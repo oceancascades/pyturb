@@ -313,11 +313,7 @@ def clean_spec(
         sliding_window_view(y_c, n_fft, axis=0)[::step], dtype=np.float64
     ).transpose(0, 2, 1)
 
-    # Apply window: (n_seg, n_fft, n_ch) * (n_fft,)
-    y_segs *= win[np.newaxis, :, np.newaxis]
-    yc_segs *= win[np.newaxis, :, np.newaxis]
-
-    # Linear detrend each segment (matches MATLAB 'linear' method)
+    # Detrend before windowing to reduce spectral leakage
     x = np.linspace(0.0, 1.0, n_fft, dtype=np.float64)
     xm = x - x.mean()
     xm_ss = np.dot(xm, xm)  # sum of squares
@@ -326,6 +322,7 @@ def clean_spec(
         mean_y = segs.mean(axis=1, keepdims=True)
         slope = np.einsum("stc,t->sc", segs, xm) / xm_ss
         segs -= mean_y + slope[:, np.newaxis, :] * xm[np.newaxis, :, np.newaxis]
+        segs *= win[np.newaxis, :, np.newaxis]
 
     # One-sided FFT: (n_seg, n_freq, n_ch)
     Y = np.fft.rfft(y_segs, axis=1)
