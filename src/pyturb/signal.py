@@ -200,7 +200,8 @@ def block_mean(y: ArrayLike, n: int) -> np.ndarray:
 def window_psd(y: ArrayLike, fs: float, n_fft: int, n_diss: int, window: str = "hann"):
     """Compute windowed power spectral density averaged over dissipation windows.
 
-    Assumes y has been pre-trimmed to fit an exact number of windows.
+    Each FFT segment is linearly detrended. Assumes y has been pre-trimmed to
+    fit an exact number of windows.
     """
     y = np.asarray(y)
     fft_overlap = n_fft // 2
@@ -213,9 +214,9 @@ def window_psd(y: ArrayLike, fs: float, n_fft: int, n_diss: int, window: str = "
         raise ValueError("n_diss must be multiple of n_fft")
 
     win = sig.windows.get_window(window, n_fft)
-    y_windowed = (
-        sliding_window_view(y, n_fft, writeable=True)[:: n_fft - fft_overlap, :] * win
-    )
+    segs = sliding_window_view(y, n_fft)[:: n_fft - fft_overlap, :]
+    # Detrend before windowing to reduce spectral leakage
+    y_windowed = sig.detrend(segs.astype(np.float64), axis=1) * win
     fft = np.fft.fft(y_windowed, axis=1)[:, : n_fft // 2 + 1]
     PSD = 2 * np.real(fft * fft.conj()) / (np.sum(win**2) * fs)
     freq = np.fft.fftfreq(n_fft, d=1 / fs)[: n_fft // 2 + 1]
@@ -279,7 +280,8 @@ def clean_spec(
     clean_psd : ndarray, shape (n_windows, n_y, n_fft // 2 + 1)
         Cleaned auto-spectra of ``y`` averaged over dissipation windows. If
         ``y`` has a single channel the channel axis is squeezed out, leaving
-        shape ``(n_windows, n_fft // 2 + 1)``.
+        shape ``(n_windows, n_fft // 2 + 1)``. All NaN if a dissipation window
+        holds too few FFT segments for the number of references.
     """
     y = np.asarray(y, dtype=np.float64)
     y_c = np.asarray(y_c, dtype=np.float64)
@@ -296,6 +298,8 @@ def clean_spec(
     fft_overlap = n_fft // 2
     n_freq = n_fft // 2 + 1
     step = n_fft - fft_overlap
+
+    freq = np.fft.rfftfreq(n_fft, d=1.0 / fs)
 
     # Build window and normalisation factor
     win = sig.windows.get_window(window, n_fft).astype(np.float64)
@@ -314,15 +318,8 @@ def clean_spec(
     ).transpose(0, 2, 1)
 
     # Detrend before windowing to reduce spectral leakage
-    x = np.linspace(0.0, 1.0, n_fft, dtype=np.float64)
-    xm = x - x.mean()
-    xm_ss = np.dot(xm, xm)  # sum of squares
-    for segs in (y_segs, yc_segs):
-        # segs: (n_seg, n_fft, n_ch)
-        mean_y = segs.mean(axis=1, keepdims=True)
-        slope = np.einsum("stc,t->sc", segs, xm) / xm_ss
-        segs -= mean_y + slope[:, np.newaxis, :] * xm[np.newaxis, :, np.newaxis]
-        segs *= win[np.newaxis, :, np.newaxis]
+    y_segs = sig.detrend(y_segs, axis=1) * win[:, np.newaxis]
+    yc_segs = sig.detrend(yc_segs, axis=1) * win[:, np.newaxis]
 
     # One-sided FFT: (n_seg, n_freq, n_ch)
     Y = np.fft.rfft(y_segs, axis=1)
@@ -338,6 +335,19 @@ def clean_spec(
 
     # Trim to exact number of complete dissipation windows
     n_seg_used = n_windows * ffts_per_diss
+
+    bias = 1.0 - 1.02 * n_c / ffts_per_diss
+    if bias <= 0:
+        _log.warning(
+            "Goodman cleaning with %d references needs more than %.1f FFT segments "
+            "per dissipation window but has %d; returning NaN spectra",
+            n_c,
+            1.02 * n_c,
+            ffts_per_diss,
+        )
+        shape = (n_windows, n_freq) if n_y == 1 else (n_windows, n_y, n_freq)
+        return freq, np.full(shape, np.nan)
+
     Y = Y[:n_seg_used].reshape(n_windows, ffts_per_diss, n_freq, n_y)
     C = C[:n_seg_used].reshape(n_windows, ffts_per_diss, n_freq, n_c)
 
@@ -389,17 +399,12 @@ def clean_spec(
 
     # ------------------------------------------------------------------
     # Bias correction (RSI Technical Note 61)
-    # R = 1 / (1 - 1.02 * n_references / n_fft_segments)
+    # bias = 1 - 1.02 * n_references / n_fft_segments
     # ------------------------------------------------------------------
-    n_segments = ffts_per_diss
-    R = 1.0 / (1.0 - 1.02 * n_c / n_segments)
-    clean_psd *= R
+    clean_psd /= bias
 
     # Ensure non-negative (numerical noise can cause tiny negatives)
     np.maximum(clean_psd, 0.0, out=clean_psd)
-
-    # Frequency vector
-    freq = np.fft.rfftfreq(n_fft, d=1.0 / fs)
 
     # Transpose to (n_windows, n_y, n_freq) for consistency with
     # how callers store spectra per channel.
