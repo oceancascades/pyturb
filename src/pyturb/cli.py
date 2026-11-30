@@ -551,7 +551,7 @@ def eps(
         bool,
         typer.Option(
             "--accel-clean/--no-accel-clean",
-            help="Apply Goodman coherent-noise removal using accelerometers",
+            help="Remove accelerometer-coherent noise from shear spectra (Goodman)",
             show_default=True,
         ),
     ] = False,
@@ -559,7 +559,10 @@ def eps(
         bool,
         typer.Option(
             "--emc-clean/--no-emc-clean",
-            help="Apply Goodman coherent-noise removal using EM current meter driving current",
+            help=(
+                "Remove EM current meter noise from shear and temperature "
+                "gradient spectra (Goodman)"
+            ),
             show_default=True,
         ),
     ] = True,

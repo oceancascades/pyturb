@@ -179,10 +179,9 @@ class ProfileConfig:
     # CLI sets this only when the user explicitly passes --despike to `eps`.
     force_despike: bool = False
 
-    accel_clean: bool = False  # Goodman coherent-noise removal using accelerometers
-    emc_clean: bool = (
-        True  # Goodman coherent-noise removal using EM current meter channels
-    )
+    # Goodman coherent-noise removal
+    accel_clean: bool = False  # Accelerometer references, shear only
+    emc_clean: bool = True  # EM current references, shear and temperature gradient
     accel_channels: tuple[str, ...] = ("Ax", "Ay", "Az")
     emc_channels: tuple[str, ...] = (
         "EMC_Cur",
@@ -372,7 +371,7 @@ def prepare_profile(
     Probe signals (shear, gradT) are left in their raw calibrated units. The
     velocity normalisation that converts them to physical gradients is applied
     later in the spectral domain using the window-mean speed (see
-    ``_compute_shear_spectra_with_cleaning``). Keeping the time series raw
+    ``_compute_spectra_with_cleaning``). Keeping the time series raw
     means despiking and high-pass filtering operate on stationary signals
     whose amplitude does not balloon near turnarounds.
 
@@ -1640,14 +1639,52 @@ def _attach_window_scalars(
     return ds
 
 
-def _compute_shear_spectra_with_cleaning(
+def _noise_references(ds: xr.Dataset, channels: tuple[str, ...]) -> list[str]:
+    """Channels present in ``ds`` at the fast sampling rate."""
+    present = [ch for ch in channels if ch in ds]
+    fast = [ch for ch in present if ds[ch].dims == ("t_fast",)]
+    if slow := [ch for ch in present if ch not in fast]:
+        _log.warning(
+            "Not using %s for Goodman cleaning: not sampled at the fast rate",
+            ", ".join(slow),
+        )
+    return fast
+
+
+def _goodman_clean(
+    ds: xr.Dataset,
+    spectra: dict[str, np.ndarray],
+    probes: tuple[str, ...],
+    refs: list[str],
+    params: dict,
+) -> None:
+    """Replace ``spectra[probe]`` in place with spectra cleaned against ``refs``."""
+    probes = tuple(p for p in probes if p in spectra)
+    if not probes or not refs:
+        return
+    _, psd = clean_spec(
+        np.column_stack([ds[f"{p}_clean"].values for p in probes]),
+        np.column_stack([ds[ch].values for ch in refs]),
+        params["n_fft"],
+        float(ds.fs_fast),
+        params["n_diss"],
+    )
+    psd = psd.reshape(psd.shape[0], len(probes), -1)
+    spectra.update({p: psd[:, i, :] for i, p in enumerate(probes)})
+    _log.info("Goodman cleaned %s using %s", ", ".join(probes), ", ".join(refs))
+
+
+def _compute_spectra_with_cleaning(
     ds: xr.Dataset, params: dict, config: ProfileConfig
 ) -> tuple[xr.Dataset, np.ndarray, dict[str, np.ndarray]]:
     """Compute power spectra and optionally apply Goodman coherent-noise removal.
 
+    Shear is cleaned with the accelerometer and EM current references, and
+    temperature gradient with the EM current only.
+
     Returns the dataset with ``frequency`` coord and ``S_*`` data vars
     attached, plus the frequency vector and spectra dict (for downstream
-    epsilon estimation).
+    epsilon and chi estimation).
     """
     freq, spectra = compute_spectra(
         ds,
@@ -1657,49 +1694,15 @@ def _compute_shear_spectra_with_cleaning(
         params["n_diss"],
     )
 
-    if config.accel_clean or config.emc_clean:
-        avail_accel = (
-            [ch for ch in config.accel_channels if ch in ds]
-            if config.accel_clean
-            else []
+    accel = _noise_references(ds, config.accel_channels) if config.accel_clean else []
+    emc = _noise_references(ds, config.emc_channels) if config.emc_clean else []
+    if config.accel_clean and not accel:
+        _log.warning(
+            "Goodman cleaning requested but no accelerometer channels (%s) found",
+            ", ".join(config.accel_channels),
         )
-        avail_emc = (
-            [ch for ch in config.emc_channels if ch in ds] if config.emc_clean else []
-        )
-        all_noise_refs = avail_accel + avail_emc
-        if all_noise_refs:
-            avail_shear = [p for p in config.shear_probes if f"{p}_clean" in ds]
-            if avail_shear:
-                accel_data = np.column_stack([ds[ch].values for ch in all_noise_refs])
-                shear_data = np.column_stack(
-                    [ds[f"{p}_clean"].values for p in avail_shear]
-                )
-                freq_clean, clean_psd = clean_spec(
-                    shear_data,
-                    accel_data,
-                    params["n_fft"],
-                    float(ds.fs_fast),
-                    params["n_diss"],
-                )
-                # clean_psd shape: (n_windows, n_probes, n_freq) or (n_windows, n_freq)
-                if clean_psd.ndim == 2:
-                    spectra[avail_shear[0]] = clean_psd
-                else:
-                    for i, p in enumerate(avail_shear):
-                        spectra[p] = clean_psd[:, i, :]
-                freq = freq_clean
-                _log.info(
-                    "Applied Goodman cleaning using %s", ", ".join(all_noise_refs)
-                )
-        else:
-            requested = (list(config.accel_channels) if config.accel_clean else []) + (
-                list(config.emc_channels) if config.emc_clean else []
-            )
-            _log.warning(
-                "Goodman cleaning requested but no noise reference channels (%s) "
-                "found in dataset",
-                ", ".join(requested),
-            )
+    _goodman_clean(ds, spectra, config.shear_probes, accel + emc, params)
+    _goodman_clean(ds, spectra, config.temperature_probes, emc, params)
 
     # Convert spectra so that they represent shear variance [s-2/Hz]
     W = ds["W"].values
@@ -2007,7 +2010,7 @@ def process_profile(
         if probe in ds
     }
     ds = _attach_window_scalars(ds, params, config, range_masks, fit_confident)
-    ds, freq, spectra = _compute_shear_spectra_with_cleaning(ds, params, config)
+    ds, freq, spectra = _compute_spectra_with_cleaning(ds, params, config)
     ds = _attach_epsilon(ds, freq, spectra, config, params)
     ds = _attach_chi(ds, freq, spectra, config, params, cal_params, fit_confident)
     if config.trim_bottom_impact:
