@@ -244,7 +244,7 @@ def clean_spec(
 
     Given a time series ``y`` and one or more reference (coherent / correlated)
     signals ``y_c``, this returns the auto-spectra of ``y`` with the portion
-    coherent with ``y_c`` subtracted in the cross-spectral domain. The classic
+    coherent with ``y_c`` subtracted in the cross-spectral domain. The expected
     use case is removing accelerometer- or EM-current-coherent vibration from
     shear-probe spectra, but the algorithm is general: any reference signals
     expected to share linear, coherent power with ``y`` can be used.
